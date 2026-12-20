@@ -73,14 +73,40 @@ def _fill_js(username: str, password: str) -> str:
         el.dispatchEvent(new Event('change', {{ bubbles: true }}));
     }};
 
-    const pw = Array.from(document.querySelectorAll('input[type="password"]'))
-        .find(el => el.offsetParent !== null && !el.value);
-    if (!pw) return false;
+    const pws = Array.from(document.querySelectorAll('input[type="password"]'))
+        .filter(el => el.offsetParent !== null && !el.value);
+    if (pws.length === 0) return false;
 
+    const scorePw = (el) => {{
+        const form = el.closest('form');
+        const ctx = form ? (form.textContent + ' ' + form.id + ' ' + form.className + ' ' + (form.getAttribute('action') || '')).toLowerCase() : '';
+        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+        const pwCount = form ? form.querySelectorAll('input[type="password"]').length : 1;
+        let s = 0;
+        if (ac === 'current-password') s += 10;
+        if (ac === 'new-password') s -= 10;
+        if (pwCount > 1) s -= 8;
+        if (/sign[ -]?in|log[ -]?in|login|signin/.test(ctx)) s += 5;
+        if (/register|sign[ -]?up|signup|create account/.test(ctx)) s -= 6;
+        return s;
+    }};
+
+    pws.sort((a, b) => scorePw(b) - scorePw(a));
+    const pw = pws[0];
     const form = pw.closest('form') || document;
     const userCandidates = Array.from(form.querySelectorAll(
-        'input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input:not([type])'
+        'input[autocomplete="username"], input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[placeholder*="email" i], input:not([type])'
     )).filter(el => el.offsetParent !== null && !el.value && el !== pw);
+    const scoreUser = (el) => {{
+        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+        const meta = ((el.type || '') + ' ' + (el.name || '') + ' ' + (el.placeholder || '')).toLowerCase();
+        let s = 0;
+        if (ac === 'username' || ac === 'email') s += 10;
+        if (el.type === 'email' || /email/.test(meta)) s += 5;
+        if (/user|login/.test(meta)) s += 3;
+        return s;
+    }};
+    userCandidates.sort((a, b) => scoreUser(b) - scoreUser(a));
     if (userCandidates.length > 0 && {u}) {{
         setVal(userCandidates[0], {u});
     }}
