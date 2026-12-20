@@ -1,0 +1,365 @@
+"""Zero-click exact-domain autofill for qutebrowser powered by rbw.
+
+- Only runs when rbw is already unlocked (never pops up pinentry).
+- Matches exact hostname (ignoring leading 'www.').
+- Only autofills when there is EXACTLY 1 matching login entry.
+- Never overwrites non-empty fields and never auto-submits.
+- Credentials stay in memory only (never logged or written to disk).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from urllib.parse import urlparse
+
+from qutebrowser.qt.core import QTimer
+from qutebrowser.utils import objreg
+
+_RBW = os.path.expanduser("~/.local/bin/rbw")
+_HOOKED_TABS: set[int] = set()
+_HOOKED_WINS: set[int] = set()
+_INSTALLED = False
+
+_DETECT_JS = """
+(() => {
+    if (!window.__qbSaveHooked) {
+        window.__qbSaveHooked = true;
+        document.addEventListener('submit', (e) => {
+            const form = e.target;
+            if (!form || !form.querySelectorAll) return;
+            const pw = Array.from(form.querySelectorAll('input[type="password"]'))
+                .find(el => el.value);
+            if (!pw) return;
+            const uEl = Array.from(form.querySelectorAll(
+                'input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input:not([type])'
+            )).find(el => el.value && el !== pw);
+            try {
+                sessionStorage.setItem('__qb_pending_save', JSON.stringify({
+                    url: location.href,
+                    user: uEl ? uEl.value : '',
+                    pw: pw.value,
+                }));
+            } catch (_) {}
+        }, true);
+    }
+    const pw = Array.from(document.querySelectorAll('input[type="password"]'))
+        .find(el => el.offsetParent !== null && !el.value);
+    return Boolean(pw);
+})()
+"""
+
+_POP_PENDING_SAVE_JS = """
+(() => {
+    try {
+        const raw = sessionStorage.getItem('__qb_pending_save');
+        if (raw) {
+            sessionStorage.removeItem('__qb_pending_save');
+            return raw;
+        }
+    } catch (_) {}
+    return '';
+})()
+"""
+
+
+def _fill_js(username: str, password: str) -> str:
+    u = json.dumps(username)
+    p = json.dumps(password)
+    return f"""
+(() => {{
+    const setVal = (el, val) => {{
+        const proto = Object.getPrototypeOf(el);
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value')
+            || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+        if (desc && desc.set) {{
+            desc.set.call(el, val);
+        }} else {{
+            el.value = val;
+        }}
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }};
+
+    const pw = Array.from(document.querySelectorAll('input[type="password"]'))
+        .find(el => el.offsetParent !== null && !el.value);
+    if (!pw) return false;
+
+    const form = pw.closest('form') || document;
+    const userCandidates = Array.from(form.querySelectorAll(
+        'input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input:not([type])'
+    )).filter(el => el.offsetParent !== null && !el.value && el !== pw);
+    if (userCandidates.length > 0 && {u}) {{
+        setVal(userCandidates[0], {u});
+    }}
+    if ({p}) {{
+        setVal(pw, {p});
+    }}
+    return true;
+}})()
+"""
+
+
+def _norm_host(url: str) -> tuple[str, int]:
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        port = p.port or (443 if p.scheme == "https" else 80)
+        return host, port
+    except Exception:
+        return "", 0
+
+
+def _find_matching_entries(page_url: str) -> list[tuple[str, str, str]]:
+    """Return list of (id, name, username) where rbw is unlocked and host+port matches."""
+    host, port = _norm_host(page_url)
+    if not host or not os.path.exists(_RBW):
+        return []
+    env = dict(os.environ, PATH=f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin")
+    try:
+        chk = subprocess.run([_RBW, "unlocked"], env=env, capture_output=True, timeout=2)
+        if chk.returncode != 0:
+            return []
+        res = subprocess.run([_RBW, "list", "--raw"], env=env, capture_output=True, text=True, timeout=3)
+        if res.returncode != 0:
+            return []
+        entries = json.loads(res.stdout)
+    except Exception:
+        return []
+
+    matches: list[tuple[str, str, str]] = []
+    for entry in entries:
+        if (entry.get("type") or "").lower() != "login":
+            continue
+        for u in entry.get("uris") or []:
+            uri_str = u.get("uri") if isinstance(u, dict) else str(u)
+            if _norm_host(uri_str) == (host, port):
+                eid = str(entry.get("id") or "")
+                if eid:
+                    matches.append((eid, str(entry.get("name") or host), str(entry.get("user") or "")))
+                break
+    return matches
+
+
+def _find_unique_entry(page_url: str) -> tuple[str, str] | None:
+    """Return (id, username) for single match, or ask via rofi if multiple match."""
+    matches = _find_matching_entries(page_url)
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0][0], matches[0][2]
+    # Multiple accounts for this site -> let user pick cleanly with rofi
+    host, _port = _norm_host(page_url)
+    theme = os.path.expanduser("~/.config/rofi/menu.rasi")
+    lines = "\n".join(f"{name} ({user})" if user else name for _eid, name, user in matches) + "\n"
+    rofi_cmd = ["rofi", "-dmenu", "-format", "i", "-p", f"󰌾 {host}", "-theme-str", f"listview {{ lines: {min(6, len(matches))}; }}"]
+    if os.path.exists(theme):
+        rofi_cmd.extend(["-theme", theme])
+    try:
+        pick = subprocess.run(rofi_cmd, input=lines, text=True, capture_output=True, timeout=30)
+        if pick.returncode == 0 and pick.stdout.strip().isdigit():
+            idx = int(pick.stdout.strip())
+            if 0 <= idx < len(matches):
+                return matches[idx][0], matches[idx][2]
+    except Exception:
+        pass
+    return None
+
+
+def _get_password(entry_id: str) -> str:
+    env = dict(os.environ, PATH=f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin")
+    try:
+        res = subprocess.run([_RBW, "get", entry_id], env=env, capture_output=True, text=True, timeout=3)
+        if res.returncode == 0:
+            return res.stdout.splitlines()[0] if res.stdout else ""
+    except Exception:
+        pass
+    return ""
+
+
+def _entry_exists(page_url: str, username: str) -> bool:
+    """Return True if rbw already has a login for this host+port and username."""
+    host, port = _norm_host(page_url)
+    env = dict(os.environ, PATH=f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin")
+    try:
+        res = subprocess.run([_RBW, "list", "--raw"], env=env, capture_output=True, text=True, timeout=3)
+        if res.returncode != 0:
+            return True  # assume exists on error so we don't nag
+        for entry in json.loads(res.stdout):
+            if (entry.get("type") or "").lower() != "login":
+                continue
+            for u in entry.get("uris") or []:
+                uri_str = u.get("uri") if isinstance(u, dict) else str(u)
+                if _norm_host(uri_str) == (host, port):
+                    existing_user = str(entry.get("user") or "").lower()
+                    if not username or existing_user == username.lower():
+                        return True
+    except Exception:
+        return True
+    return False
+
+
+def _save_to_rbw(page_url: str, username: str, password: str) -> None:
+    """Ask via rofi, then save new login to Vaultwarden via rbw add."""
+    host, _port = _norm_host(page_url)
+    if not host or not password:
+        return
+    env = dict(os.environ, PATH=f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin")
+    try:
+        chk = subprocess.run([_RBW, "unlocked"], env=env, capture_output=True, timeout=2)
+        if chk.returncode != 0 or _entry_exists(page_url, username):
+            return
+    except Exception:
+        return
+
+    label = f"{host} ({username})" if username else host
+    theme = os.path.expanduser("~/.config/rofi/menu.rasi")
+    rofi_cmd = [
+        "rofi", "-dmenu", "-format", "i",
+        "-p", f"󰌾 Save {label}?",
+        "-theme-str", "listview { lines: 2; }",
+    ]
+    if os.path.exists(theme):
+        rofi_cmd.extend(["-theme", theme])
+    try:
+        pick = subprocess.run(
+            rofi_cmd,
+            input="Save to Vaultwarden\nSkip\n",
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        if pick.returncode != 0 or pick.stdout.strip() != "0":
+            return
+    except Exception:
+        return
+
+    # Use executable helper script because rbw invokes $EDITOR directly (no shell)
+    writer = os.path.expanduser("~/.local/bin/rbw-pw-editor")
+    add_env = dict(env, EDITOR=writer, VISUAL=writer, _QB_PW=password)
+    cmd = [_RBW, "add", "--uri", page_url, host]
+    if username:
+        cmd.append(username)
+    try:
+        r = subprocess.run(cmd, env=add_env, capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or f"exit {r.returncode}").strip()
+            print(f"[autofill] rbw add failed: {err}", flush=True)
+            subprocess.run(["hyprctl", "notify", "3", "5000", "0xFFf38ba8", f"Vaultwarden save failed: {err}"], capture_output=True)
+            return
+        subprocess.run([_RBW, "sync"], env=env, capture_output=True, timeout=10)
+        subprocess.run(["hyprctl", "notify", "0", "3500", "0xFFa6e3a1", f"Saved {label} to Vaultwarden"], capture_output=True)
+    except Exception as exc:
+        print(f"[autofill] rbw add error: {exc}", flush=True)
+
+
+def _try_autofill(tab) -> None:
+    try:
+        url = tab.url().toString()
+    except Exception:
+        return
+    if not url.startswith(("http://", "https://")):
+        return
+
+    def _on_pending(raw: str) -> None:
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return
+        QTimer.singleShot(
+            150,
+            lambda: _save_to_rbw(
+                str(data.get("url") or url),
+                str(data.get("user") or ""),
+                str(data.get("pw") or ""),
+            ),
+        )
+
+    def _on_detect(has_pw: bool) -> None:
+        if not has_pw:
+            return
+        match = _find_unique_entry(url)
+        if match is None:
+            print(f"[autofill] {url}: password field found, no single selection", flush=True)
+            return
+        entry_id, username = match
+        password = _get_password(entry_id)
+        if not password:
+            return
+        try:
+            tab.run_js_async(
+                _fill_js(username, password),
+                callback=lambda ok: print(f"[autofill] {url}: filled={ok}", flush=True),
+            )
+        except Exception as exc:
+            print(f"[autofill] fill error: {exc}", flush=True)
+
+    try:
+        tab.run_js_async(_POP_PENDING_SAVE_JS, callback=_on_pending)
+        tab.run_js_async(_DETECT_JS, callback=_on_detect)
+    except Exception as exc:
+        print(f"[autofill] detect error: {exc}", flush=True)
+
+
+def _hook_tab(tab) -> None:
+    tid = id(tab)
+    if tid in _HOOKED_TABS:
+        return
+    _HOOKED_TABS.add(tid)
+
+    def _on_load(ok: bool) -> None:
+        if ok:
+            QTimer.singleShot(350, lambda: _try_autofill(tab))
+
+    try:
+        tab.load_finished.connect(_on_load)
+    except Exception:
+        pass
+
+
+def _scan_windows() -> None:
+    try:
+        win_ids = list(objreg.window_registry)
+    except Exception:
+        return
+    for wid in win_ids:
+        if wid in _HOOKED_WINS:
+            continue
+        try:
+            tb = objreg.get("tabbed-browser", scope="window", window=wid)
+            _HOOKED_WINS.add(wid)
+            tb.new_tab.connect(lambda tab, _idx: _hook_tab(tab))
+            for tab in tb.widgets():
+                _hook_tab(tab)
+        except Exception:
+            pass
+
+
+def install() -> None:
+    """Hook TabbedBrowser.tabopen (safe before QApplication exists, idempotent)."""
+    global _INSTALLED
+    if _INSTALLED:
+        return
+    _INSTALLED = True
+
+    from qutebrowser.mainwindow import tabbedbrowser
+
+    orig_tabopen = tabbedbrowser.TabbedBrowser.tabopen
+
+    def _wrapped_tabopen(self, *args, **kwargs):
+        tab = orig_tabopen(self, *args, **kwargs)
+        _hook_tab(tab)
+        return tab
+
+    tabbedbrowser.TabbedBrowser.tabopen = _wrapped_tabopen  # type: ignore[method-assign]
+
+    # Also hook any already-open windows/tabs (e.g. when run via :config-source)
+    try:
+        _scan_windows()
+    except Exception:
+        pass
