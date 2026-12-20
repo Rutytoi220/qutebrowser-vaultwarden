@@ -92,6 +92,9 @@ def _fill_js(username: str, password: str) -> str:
 """
 
 
+import ipaddress
+
+
 def _norm_host(url: str) -> tuple[str, int]:
     try:
         p = urlparse(url)
@@ -99,7 +102,23 @@ def _norm_host(url: str) -> tuple[str, int]:
         if host.startswith("www."):
             host = host[4:]
         port = p.port or (443 if p.scheme == "https" else 80)
-        return host, port
+        # Keep exact IP+port for self-hosted services (e.g. 100.100.33.5:5000 vs :2283)
+        try:
+            ipaddress.ip_address(host)
+            return host, port
+        except ValueError:
+            pass
+        if host == "localhost":
+            return host, port
+        # Base domain matching (Bitwarden default): accounts.google.com == myaccount.google.com
+        parts = host.split(".")
+        if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in ("co", "com", "org", "net", "gov", "ac"):
+            base = ".".join(parts[-3:])
+        elif len(parts) >= 2:
+            base = ".".join(parts[-2:])
+        else:
+            base = host
+        return base, port
     except Exception:
         return "", 0
 
