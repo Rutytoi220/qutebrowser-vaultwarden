@@ -1,10 +1,14 @@
-"""Zero-click exact-domain autofill for qutebrowser powered by rbw.
+"""Zero-click exact (host, port) autofill & opt-in auto-save for qutebrowser.
 
-- Only runs when rbw is already unlocked (never pops up pinentry).
-- Matches exact hostname (ignoring leading 'www.').
-- Only autofills when there is EXACTLY 1 matching login entry.
+Security design:
+- Runs only when rbw is already unlocked (never pops up pinentry).
+- Matches exact (hostname, port), ignoring leading 'www.'.
+- Never stores credentials in sessionStorage, localStorage, or page-accessible JS.
+- Runs detection/capture in QtWebEngine's isolated application JS world
+  (usertypes.JsWorld.application) so page scripts cannot inspect or hijack it.
+- Keeps any pending auto-save candidate strictly in Python memory keyed by tab id,
+  and pops it immediately on the next load_finished.
 - Never overwrites non-empty fields and never auto-submits.
-- Credentials stay in memory only (never logged or written to disk).
 """
 
 from __future__ import annotations
@@ -15,51 +19,38 @@ import subprocess
 from urllib.parse import urlparse
 
 from qutebrowser.qt.core import QTimer
-from qutebrowser.utils import objreg
+from qutebrowser.utils import objreg, usertypes
 
 _RBW = os.path.expanduser("~/.local/bin/rbw")
 _HOOKED_TABS: set[int] = set()
 _HOOKED_WINS: set[int] = set()
+_PENDING_SAVES: dict[int, tuple[str, str, str]] = {}
 _INSTALLED = False
+
+_JS_WORLD = usertypes.JsWorld.application
 
 _DETECT_JS = """
 (() => {
-    if (!window.__qbSaveHooked) {
-        window.__qbSaveHooked = true;
-        document.addEventListener('submit', (e) => {
-            const form = e.target;
-            if (!form || !form.querySelectorAll) return;
-            const pw = Array.from(form.querySelectorAll('input[type="password"]'))
-                .find(el => el.value);
-            if (!pw) return;
-            const uEl = Array.from(form.querySelectorAll(
-                'input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input:not([type])'
-            )).find(el => el.value && el !== pw);
-            try {
-                sessionStorage.setItem('__qb_pending_save', JSON.stringify({
-                    url: location.href,
-                    user: uEl ? uEl.value : '',
-                    pw: pw.value,
-                }));
-            } catch (_) {}
-        }, true);
-    }
     const pw = Array.from(document.querySelectorAll('input[type="password"]'))
         .find(el => el.offsetParent !== null && !el.value);
     return Boolean(pw);
 })()
 """
 
-_POP_PENDING_SAVE_JS = """
+_CAPTURE_FORM_JS = """
 (() => {
-    try {
-        const raw = sessionStorage.getItem('__qb_pending_save');
-        if (raw) {
-            sessionStorage.removeItem('__qb_pending_save');
-            return raw;
-        }
-    } catch (_) {}
-    return '';
+    const pw = Array.from(document.querySelectorAll('input[type="password"]'))
+        .find(el => el.value);
+    if (!pw) return '';
+    const form = pw.closest('form') || document;
+    const uEl = Array.from(form.querySelectorAll(
+        'input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input:not([type])'
+    )).find(el => el.value && el !== pw);
+    return JSON.stringify({
+        url: location.href,
+        user: uEl ? uEl.value : '',
+        pw: pw.value,
+    });
 })()
 """
 
@@ -151,7 +142,6 @@ def _find_unique_entry(page_url: str) -> tuple[str, str] | None:
         return None
     if len(matches) == 1:
         return matches[0][0], matches[0][2]
-    # Multiple accounts for this site -> let user pick cleanly with rofi
     host, _port = _norm_host(page_url)
     theme = os.path.expanduser("~/.config/rofi/menu.rasi")
     lines = "\n".join(f"{name} ({user})" if user else name for _eid, name, user in matches) + "\n"
@@ -187,7 +177,7 @@ def _entry_exists(page_url: str, username: str) -> bool:
     try:
         res = subprocess.run([_RBW, "list", "--raw"], env=env, capture_output=True, text=True, timeout=3)
         if res.returncode != 0:
-            return True  # assume exists on error so we don't nag
+            return True
         for entry in json.loads(res.stdout):
             if (entry.get("type") or "").lower() != "login":
                 continue
@@ -237,7 +227,6 @@ def _save_to_rbw(page_url: str, username: str, password: str) -> None:
     except Exception:
         return
 
-    # Use executable helper script because rbw invokes $EDITOR directly (no shell)
     writer = os.path.expanduser("~/.local/bin/rbw-pw-editor")
     add_env = dict(env, EDITOR=writer, VISUAL=writer, _QB_PW=password)
     cmd = [_RBW, "add", "--uri", page_url, host]
@@ -256,7 +245,8 @@ def _save_to_rbw(page_url: str, username: str, password: str) -> None:
         print(f"[autofill] rbw add error: {exc}", flush=True)
 
 
-def _try_autofill(tab) -> None:
+def _capture_pending(tab) -> None:
+    """Capture any non-empty password form strictly into Python memory before unload."""
     try:
         url = tab.url().toString()
     except Exception:
@@ -264,44 +254,60 @@ def _try_autofill(tab) -> None:
     if not url.startswith(("http://", "https://")):
         return
 
-    def _on_pending(raw: str) -> None:
+    tid = id(tab)
+
+    def _on_captured(raw: str) -> None:
         if not raw:
             return
         try:
             data = json.loads(raw)
         except Exception:
             return
-        QTimer.singleShot(
-            150,
-            lambda: _save_to_rbw(
+        pw = str(data.get("pw") or "")
+        if pw:
+            _PENDING_SAVES[tid] = (
                 str(data.get("url") or url),
                 str(data.get("user") or ""),
-                str(data.get("pw") or ""),
-            ),
-        )
+                pw,
+            )
+
+    try:
+        tab.run_js_async(_CAPTURE_FORM_JS, callback=_on_captured, world=_JS_WORLD)
+    except Exception as exc:
+        print(f"[autofill] capture error: {exc}", flush=True)
+
+
+def _try_autofill(tab) -> None:
+    # Always pop any pending save immediately from Python memory
+    pending = _PENDING_SAVES.pop(id(tab), None)
+    if pending is not None:
+        p_url, p_user, p_pw = pending
+        QTimer.singleShot(150, lambda: _save_to_rbw(p_url, p_user, p_pw))
+
+    try:
+        url = tab.url().toString()
+    except Exception:
+        return
+    if not url.startswith(("http://", "https://")):
+        return
 
     def _on_detect(has_pw: bool) -> None:
         if not has_pw:
             return
         match = _find_unique_entry(url)
         if match is None:
-            print(f"[autofill] {url}: password field found, no single selection", flush=True)
             return
         entry_id, username = match
         password = _get_password(entry_id)
         if not password:
             return
         try:
-            tab.run_js_async(
-                _fill_js(username, password),
-                callback=lambda ok: print(f"[autofill] {url}: filled={ok}", flush=True),
-            )
+            tab.run_js_async(_fill_js(username, password), world=_JS_WORLD)
         except Exception as exc:
             print(f"[autofill] fill error: {exc}", flush=True)
 
     try:
-        tab.run_js_async(_POP_PENDING_SAVE_JS, callback=_on_pending)
-        tab.run_js_async(_DETECT_JS, callback=_on_detect)
+        tab.run_js_async(_DETECT_JS, callback=_on_detect, world=_JS_WORLD)
     except Exception as exc:
         print(f"[autofill] detect error: {exc}", flush=True)
 
@@ -312,12 +318,16 @@ def _hook_tab(tab) -> None:
         return
     _HOOKED_TABS.add(tid)
 
-    def _on_load(ok: bool) -> None:
+    def _on_load_started() -> None:
+        _capture_pending(tab)
+
+    def _on_load_finished(ok: bool) -> None:
         if ok:
             QTimer.singleShot(350, lambda: _try_autofill(tab))
 
     try:
-        tab.load_finished.connect(_on_load)
+        tab.load_started.connect(_on_load_started)
+        tab.load_finished.connect(_on_load_finished)
     except Exception:
         pass
 
@@ -358,7 +368,6 @@ def install() -> None:
 
     tabbedbrowser.TabbedBrowser.tabopen = _wrapped_tabopen  # type: ignore[method-assign]
 
-    # Also hook any already-open windows/tabs (e.g. when run via :config-source)
     try:
         _scan_windows()
     except Exception:
