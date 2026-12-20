@@ -325,9 +325,14 @@ def _hook_tab(tab) -> None:
         if ok:
             QTimer.singleShot(350, lambda: _try_autofill(tab))
 
+    def _on_url_changed(_url) -> None:
+        # Handle SPA login transitions (e.g. Google email -> challenge/pwd)
+        QTimer.singleShot(700, lambda: _try_autofill(tab))
+
     try:
         tab.load_started.connect(_on_load_started)
         tab.load_finished.connect(_on_load_finished)
+        tab.url_changed.connect(_on_url_changed)
     except Exception:
         pass
 
