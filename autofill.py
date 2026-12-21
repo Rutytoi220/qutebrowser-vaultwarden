@@ -1,18 +1,20 @@
-"""Zero-click exact (host, port) autofill & opt-in auto-save for qutebrowser.
+"""Zero-click domain/host autofill & opt-in auto-save for qutebrowser.
 
 Security design:
 - Runs only when rbw is already unlocked (never pops up pinentry).
-- Matches exact (hostname, port), ignoring leading 'www.'.
+- Matches base domain (Bitwarden default) for public hostnames and exact
+  (hostname, port) for IP addresses and localhost.
 - Never stores credentials in sessionStorage, localStorage, or page-accessible JS.
 - Runs detection/capture in QtWebEngine's isolated application JS world
   (usertypes.JsWorld.application) so page scripts cannot inspect or hijack it.
 - Keeps any pending auto-save candidate strictly in Python memory keyed by tab id,
-  and pops it immediately on the next load_finished.
+  and pops it immediately on the next navigation/load.
 - Never overwrites non-empty fields and never auto-submits.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import subprocess
@@ -25,33 +27,133 @@ _RBW = os.path.expanduser("~/.local/bin/rbw")
 _HOOKED_TABS: set[int] = set()
 _HOOKED_WINS: set[int] = set()
 _PENDING_SAVES: dict[int, tuple[str, str, str]] = {}
+_TAB_GEN: dict[int, int] = {}
+_FILLED_URLS: dict[int, str] = {}
 _INSTALLED = False
 
 _JS_WORLD = usertypes.JsWorld.application
+_RETRY_DELAYS_MS = (250, 900, 2000, 4000)
 
-_DETECT_JS = """
-(() => {
-    const pw = Array.from(document.querySelectorAll('input[type="password"]'))
-        .find(el => el.offsetParent !== null && !el.value);
-    return Boolean(pw);
-})()
+_DOM_HELPERS_JS = """
+const queryInputsDeep = (root = document) => {
+    const out = [];
+    const walk = (node) => {
+        if (!node || !node.querySelectorAll) return;
+        for (const el of node.querySelectorAll('input')) out.push(el);
+        for (const el of node.querySelectorAll('*')) {
+            if (el.shadowRoot) walk(el.shadowRoot);
+        }
+    };
+    walk(root);
+    return out;
+};
+
+const isVisible = (el) => {
+    if (!el || el.disabled || el.readOnly) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+        return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+};
+
+const isPasswordField = (el) => {
+    const t = (el.getAttribute('type') || '').toLowerCase();
+    return t === 'password';
+};
+
+const fieldMeta = (el) => (
+    (el.type || '') + ' ' +
+    (el.name || '') + ' ' +
+    (el.id || '') + ' ' +
+    (el.placeholder || '') + ' ' +
+    (el.getAttribute('aria-label') || '') + ' ' +
+    (el.getAttribute('autocomplete') || '')
+).toLowerCase();
+
+const findContainer = (pw) => (
+    pw.closest('form') ||
+    pw.closest('[role="dialog"], dialog, main, section, article') ||
+    document
+);
+
+const scorePasswordField = (el) => {
+    const container = findContainer(el);
+    const ctx = (
+        (container.textContent || '').slice(0, 600) + ' ' +
+        (container.id || '') + ' ' +
+        (container.className || '') + ' ' +
+        (container.getAttribute ? (container.getAttribute('action') || '') : '')
+    ).toLowerCase();
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    const pwCount = queryInputsDeep(container).filter(isPasswordField).length;
+    let s = 0;
+    if (ac === 'current-password') s += 12;
+    if (ac === 'new-password') s -= 12;
+    if (pwCount === 1) s += 3;
+    if (pwCount > 1) s -= 8;
+    if (/sign[ -]?in|log[ -]?in|login|signin|connexion|se connecter/.test(ctx)) s += 5;
+    if (/register|sign[ -]?up|signup|create account|inscription|s'inscrire/.test(ctx)) s -= 6;
+    if (/forgot|reset password|change password/.test(ctx)) s -= 2;
+    return s;
+};
+
+const isUserCandidate = (el, pw) => {
+    if (el === pw || isPasswordField(el)) return false;
+    const t = (el.getAttribute('type') || 'text').toLowerCase();
+    if (!['text', 'email', 'tel', 'search', 'url'].includes(t)) return false;
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    if (ac === 'username' || ac === 'email') return true;
+    const meta = fieldMeta(el);
+    if (t === 'email' || t === 'tel') return true;
+    return /user|email|mail|phone|login|ident|account|pseudo|handle/.test(meta) || t === 'text';
+};
+
+const scoreUserField = (el) => {
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    const meta = fieldMeta(el);
+    let s = 0;
+    if (ac === 'username' || ac === 'email') s += 12;
+    if ((el.type || '').toLowerCase() === 'email') s += 7;
+    if (/email|mail/.test(meta)) s += 5;
+    if (/user|login|ident|account|pseudo/.test(meta)) s += 4;
+    if (/phone|tel/.test(meta)) s += 2;
+    if (/search|coupon|promo|captcha|otp|totp|2fa|code/.test(meta)) s -= 15;
+    return s;
+};
 """
 
-_CAPTURE_FORM_JS = """
-(() => {
-    const pw = Array.from(document.querySelectorAll('input[type="password"]'))
-        .find(el => el.value);
-    if (!pw) return '';
-    const form = pw.closest('form') || document;
-    const uEl = Array.from(form.querySelectorAll(
-        'input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input:not([type])'
-    )).find(el => el.value && el !== pw);
-    return JSON.stringify({
+_DETECT_JS = f"""
+(() => {{
+    {_DOM_HELPERS_JS}
+    return queryInputsDeep(document).some(el => isPasswordField(el) && isVisible(el) && !el.value);
+}})()
+"""
+
+_CAPTURE_FORM_JS = f"""
+(() => {{
+    {_DOM_HELPERS_JS}
+    const pws = queryInputsDeep(document).filter(el => isPasswordField(el) && el.value);
+    if (pws.length === 0) return '';
+    pws.sort((a, b) => scorePasswordField(b) - scorePasswordField(a));
+    const pw = pws[0];
+    let uEl = null;
+    for (const scope of [pw.closest('form'), pw.closest('[role="dialog"], dialog, main, section, article'), document]) {{
+        if (!scope) continue;
+        const cands = queryInputsDeep(scope).filter(el => el.value && isUserCandidate(el, pw));
+        if (cands.length > 0) {{
+            cands.sort((a, b) => scoreUserField(b) - scoreUserField(a));
+            uEl = cands[0];
+            break;
+        }}
+    }}
+    return JSON.stringify({{
         url: location.href,
         user: uEl ? uEl.value : '',
         pw: pw.value,
-    });
-})()
+    }});
+}})()
 """
 
 
@@ -60,7 +162,10 @@ def _fill_js(username: str, password: str) -> str:
     p = json.dumps(password)
     return f"""
 (() => {{
+    {_DOM_HELPERS_JS}
+
     const setVal = (el, val) => {{
+        try {{ el.focus(); }} catch (_e) {{}}
         const proto = Object.getPrototypeOf(el);
         const desc = Object.getOwnPropertyDescriptor(proto, 'value')
             || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
@@ -69,46 +174,37 @@ def _fill_js(username: str, password: str) -> str:
         }} else {{
             el.value = val;
         }}
-        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        try {{
+            el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: val }}));
+        }} catch (_e) {{
+            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        }}
         el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
     }};
 
-    const pws = Array.from(document.querySelectorAll('input[type="password"]'))
-        .filter(el => el.offsetParent !== null && !el.value);
+    const pws = queryInputsDeep(document).filter(el => isPasswordField(el) && isVisible(el) && !el.value);
     if (pws.length === 0) return false;
 
-    const scorePw = (el) => {{
-        const form = el.closest('form');
-        const ctx = form ? (form.textContent + ' ' + form.id + ' ' + form.className + ' ' + (form.getAttribute('action') || '')).toLowerCase() : '';
-        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-        const pwCount = form ? form.querySelectorAll('input[type="password"]').length : 1;
-        let s = 0;
-        if (ac === 'current-password') s += 10;
-        if (ac === 'new-password') s -= 10;
-        if (pwCount > 1) s -= 8;
-        if (/sign[ -]?in|log[ -]?in|login|signin/.test(ctx)) s += 5;
-        if (/register|sign[ -]?up|signup|create account/.test(ctx)) s -= 6;
-        return s;
-    }};
-
-    pws.sort((a, b) => scorePw(b) - scorePw(a));
+    pws.sort((a, b) => scorePasswordField(b) - scorePasswordField(a));
     const pw = pws[0];
-    const form = pw.closest('form') || document;
-    const userCandidates = Array.from(form.querySelectorAll(
-        'input[autocomplete="username"], input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[placeholder*="email" i], input:not([type])'
-    )).filter(el => el.offsetParent !== null && !el.value && el !== pw);
-    const scoreUser = (el) => {{
-        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-        const meta = ((el.type || '') + ' ' + (el.name || '') + ' ' + (el.placeholder || '')).toLowerCase();
-        let s = 0;
-        if (ac === 'username' || ac === 'email') s += 10;
-        if (el.type === 'email' || /email/.test(meta)) s += 5;
-        if (/user|login/.test(meta)) s += 3;
-        return s;
-    }};
-    userCandidates.sort((a, b) => scoreUser(b) - scoreUser(a));
-    if (userCandidates.length > 0 && {u}) {{
-        setVal(userCandidates[0], {u});
+
+    let uEl = null;
+    for (const scope of [pw.closest('form'), pw.closest('[role="dialog"], dialog, main, section, article'), document]) {{
+        if (!scope) continue;
+        const cands = queryInputsDeep(scope)
+            .filter(el => isVisible(el) && !el.value && isUserCandidate(el, pw));
+        if (cands.length > 0) {{
+            cands.sort((a, b) => scoreUserField(b) - scoreUserField(a));
+            if (scoreUserField(cands[0]) > -5) {{
+                uEl = cands[0];
+                break;
+            }}
+        }}
+    }}
+
+    if (uEl && {u}) {{
+        setVal(uEl, {u});
     }}
     if ({p}) {{
         setVal(pw, {p});
@@ -118,9 +214,6 @@ def _fill_js(username: str, password: str) -> str:
 """
 
 
-import ipaddress
-
-
 def _norm_host(url: str) -> tuple[str, int]:
     try:
         p = urlparse(url)
@@ -128,7 +221,7 @@ def _norm_host(url: str) -> tuple[str, int]:
         if host.startswith("www."):
             host = host[4:]
         port = p.port or (443 if p.scheme == "https" else 80)
-        # Keep exact IP+port for self-hosted services (e.g. 100.100.33.5:5000 vs :2283)
+        # Keep exact IP+port for self-hosted services (e.g. 192.0.2.10:5000 vs :2283)
         try:
             ipaddress.ip_address(host)
             return host, port
@@ -149,17 +242,21 @@ def _norm_host(url: str) -> tuple[str, int]:
         return "", 0
 
 
+def _rbw_env() -> dict[str, str]:
+    return dict(os.environ, PATH=f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin")
+
+
 def _find_matching_entries(page_url: str) -> list[tuple[str, str, str]]:
     """Return list of (id, name, username) where rbw is unlocked and host+port matches."""
     host, port = _norm_host(page_url)
     if not host or not os.path.exists(_RBW):
         return []
-    env = dict(os.environ, PATH=f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin")
+    env = _rbw_env()
     try:
         chk = subprocess.run([_RBW, "unlocked"], env=env, capture_output=True, timeout=2)
         if chk.returncode != 0:
             return []
-        res = subprocess.run([_RBW, "list", "--raw"], env=env, capture_output=True, text=True, timeout=3)
+        res = subprocess.run([_RBW, "list", "--raw"], env=env, capture_output=True, text=True, timeout=5)
         if res.returncode != 0:
             return []
         entries = json.loads(res.stdout)
@@ -205,9 +302,8 @@ def _find_unique_entry(page_url: str) -> tuple[str, str] | None:
 
 
 def _get_password(entry_id: str) -> str:
-    env = dict(os.environ, PATH=f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin")
     try:
-        res = subprocess.run([_RBW, "get", entry_id], env=env, capture_output=True, text=True, timeout=3)
+        res = subprocess.run([_RBW, "get", entry_id], env=_rbw_env(), capture_output=True, text=True, timeout=5)
         if res.returncode == 0:
             return res.stdout.splitlines()[0] if res.stdout else ""
     except Exception:
@@ -218,9 +314,8 @@ def _get_password(entry_id: str) -> str:
 def _entry_exists(page_url: str, username: str) -> bool:
     """Return True if rbw already has a login for this host+port and username."""
     host, port = _norm_host(page_url)
-    env = dict(os.environ, PATH=f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin")
     try:
-        res = subprocess.run([_RBW, "list", "--raw"], env=env, capture_output=True, text=True, timeout=3)
+        res = subprocess.run([_RBW, "list", "--raw"], env=_rbw_env(), capture_output=True, text=True, timeout=5)
         if res.returncode != 0:
             return True
         for entry in json.loads(res.stdout):
@@ -242,7 +337,7 @@ def _save_to_rbw(page_url: str, username: str, password: str) -> None:
     host, _port = _norm_host(page_url)
     if not host or not password:
         return
-    env = dict(os.environ, PATH=f"{os.path.expanduser('~/.local/bin')}:/usr/local/bin:/usr/bin")
+    env = _rbw_env()
     try:
         chk = subprocess.run([_RBW, "unlocked"], env=env, capture_output=True, timeout=2)
         if chk.returncode != 0 or _entry_exists(page_url, username):
@@ -322,9 +417,13 @@ def _capture_pending(tab) -> None:
         print(f"[autofill] capture error: {exc}", flush=True)
 
 
-def _try_autofill(tab) -> None:
+def _try_autofill(tab, gen: int | None = None) -> None:
+    tid = id(tab)
+    if gen is not None and _TAB_GEN.get(tid) != gen:
+        return
+
     # Always pop any pending save immediately from Python memory
-    pending = _PENDING_SAVES.pop(id(tab), None)
+    pending = _PENDING_SAVES.pop(tid, None)
     if pending is not None:
         p_url, p_user, p_pw = pending
         QTimer.singleShot(150, lambda: _save_to_rbw(p_url, p_user, p_pw))
@@ -336,8 +435,13 @@ def _try_autofill(tab) -> None:
     if not url.startswith(("http://", "https://")):
         return
 
+    if _FILLED_URLS.get(tid) == url:
+        return
+
     def _on_detect(has_pw: bool) -> None:
-        if not has_pw:
+        if gen is not None and _TAB_GEN.get(tid) != gen:
+            return
+        if not has_pw or _FILLED_URLS.get(tid) == url:
             return
         match = _find_unique_entry(url)
         if match is None:
@@ -346,8 +450,13 @@ def _try_autofill(tab) -> None:
         password = _get_password(entry_id)
         if not password:
             return
+
+        def _on_filled(ok: bool) -> None:
+            if ok:
+                _FILLED_URLS[tid] = url
+
         try:
-            tab.run_js_async(_fill_js(username, password), world=_JS_WORLD)
+            tab.run_js_async(_fill_js(username, password), callback=_on_filled, world=_JS_WORLD)
         except Exception as exc:
             print(f"[autofill] fill error: {exc}", flush=True)
 
@@ -357,6 +466,14 @@ def _try_autofill(tab) -> None:
         print(f"[autofill] detect error: {exc}", flush=True)
 
 
+def _schedule_autofill(tab) -> None:
+    tid = id(tab)
+    gen = _TAB_GEN.get(tid, 0) + 1
+    _TAB_GEN[tid] = gen
+    for delay in _RETRY_DELAYS_MS:
+        QTimer.singleShot(delay, lambda g=gen: _try_autofill(tab, g))
+
+
 def _hook_tab(tab) -> None:
     tid = id(tab)
     if tid in _HOOKED_TABS:
@@ -364,15 +481,16 @@ def _hook_tab(tab) -> None:
     _HOOKED_TABS.add(tid)
 
     def _on_load_started() -> None:
+        _FILLED_URLS.pop(tid, None)
         _capture_pending(tab)
 
     def _on_load_finished(ok: bool) -> None:
         if ok:
-            QTimer.singleShot(350, lambda: _try_autofill(tab))
+            _schedule_autofill(tab)
 
     def _on_url_changed(_url) -> None:
-        # Handle SPA login transitions (e.g. Google email -> challenge/pwd)
-        QTimer.singleShot(700, lambda: _try_autofill(tab))
+        _FILLED_URLS.pop(tid, None)
+        _schedule_autofill(tab)
 
     try:
         tab.load_started.connect(_on_load_started)
