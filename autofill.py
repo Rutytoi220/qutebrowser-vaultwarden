@@ -29,6 +29,8 @@ _HOOKED_WINS: set[int] = set()
 _PENDING_SAVES: dict[int, tuple[str, str, str]] = {}
 _TAB_GEN: dict[int, int] = {}
 _FILLED_URLS: dict[int, str] = {}
+_PROMPTED_URLS: dict[int, str] = {}
+_ACTIVE_PROMPT: set[int] = set()
 _INSTALLED = False
 
 _JS_WORLD = usertypes.JsWorld.application
@@ -458,20 +460,30 @@ def _try_autofill(tab, gen: int | None = None) -> None:
     if not url.startswith(("http://", "https://")):
         return
 
+    if tid in _ACTIVE_PROMPT:
+        return
     if _FILLED_URLS.get(tid) == f"pw:{url}":
         return
 
     def _on_detect(mode: object) -> None:
         if gen is not None and _TAB_GEN.get(tid) != gen:
             return
-        if not mode:
+        if not mode or tid in _ACTIVE_PROMPT:
             return
         mode_str = str(mode)
         # Allow upgrading from 'user' (step 1) -> 'pw' (step 2) on the exact same URL
         prev = _FILLED_URLS.get(tid)
         if prev == f"pw:{url}" or (mode_str == "user" and prev == f"user:{url}"):
             return
-        match = _find_unique_entry(url)
+        # Never re-prompt via rofi on retry timers for the same URL + mode
+        if _PROMPTED_URLS.get(tid) == f"{mode_str}:{url}":
+            return
+        _ACTIVE_PROMPT.add(tid)
+        try:
+            match = _find_unique_entry(url)
+        finally:
+            _ACTIVE_PROMPT.discard(tid)
+        _PROMPTED_URLS[tid] = f"{mode_str}:{url}"
         if match is None:
             return
         entry_id, username = match
@@ -512,6 +524,7 @@ def _hook_tab(tab) -> None:
 
     def _on_load_started() -> None:
         _FILLED_URLS.pop(tid, None)
+        _PROMPTED_URLS.pop(tid, None)
         _capture_pending(tab)
 
     def _on_load_finished(ok: bool) -> None:
@@ -520,6 +533,7 @@ def _hook_tab(tab) -> None:
 
     def _on_url_changed(_url) -> None:
         _FILLED_URLS.pop(tid, None)
+        _PROMPTED_URLS.pop(tid, None)
         _schedule_autofill(tab)
 
     try:
