@@ -127,7 +127,20 @@ const scoreUserField = (el) => {
 _DETECT_JS = f"""
 (() => {{
     {_DOM_HELPERS_JS}
-    return queryInputsDeep(document).some(el => isPasswordField(el) && isVisible(el) && !el.value);
+    const inputs = queryInputsDeep(document);
+    if (inputs.some(el => isPasswordField(el) && isVisible(el) && !el.value)) {{
+        return 'pw';
+    }}
+    const urlStr = (location.pathname + ' ' + location.search).toLowerCase();
+    const authUrl = /(^|[/_?&-])(login|log-in|signin|sign-in|auth|authorize|oauth|sso|identifier|account)([/_?&-]|$)/.test(urlStr);
+    const hasExplicitUser = inputs.some(el => {{
+        if (!isVisible(el) || el.value) return false;
+        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+        return ac === 'username' || ac === 'email';
+    }});
+    if (!authUrl && !hasExplicitUser) return '';
+    const hasUser = inputs.some(el => isVisible(el) && !el.value && isUserCandidate(el, null) && scoreUserField(el) >= 4);
+    return hasUser ? 'user' : '';
 }})()
 """
 
@@ -184,7 +197,17 @@ def _fill_js(username: str, password: str) -> str:
     }};
 
     const pws = queryInputsDeep(document).filter(el => isPasswordField(el) && isVisible(el) && !el.value);
-    if (pws.length === 0) return false;
+    if (pws.length === 0) {{
+        // Two-step login page (step 1: username/email/phone only, no password input yet)
+        if (!{u}) return false;
+        const cands = queryInputsDeep(document)
+            .filter(el => isVisible(el) && !el.value && isUserCandidate(el, null));
+        if (cands.length === 0) return false;
+        cands.sort((a, b) => scoreUserField(b) - scoreUserField(a));
+        if (scoreUserField(cands[0]) < 4) return false;
+        setVal(cands[0], {u});
+        return 'user';
+    }}
 
     pws.sort((a, b) => scorePasswordField(b) - scorePasswordField(a));
     const pw = pws[0];
@@ -209,7 +232,7 @@ def _fill_js(username: str, password: str) -> str:
     if ({p}) {{
         setVal(pw, {p});
     }}
-    return true;
+    return 'pw';
 }})()
 """
 
@@ -435,25 +458,32 @@ def _try_autofill(tab, gen: int | None = None) -> None:
     if not url.startswith(("http://", "https://")):
         return
 
-    if _FILLED_URLS.get(tid) == url:
+    if _FILLED_URLS.get(tid) == f"pw:{url}":
         return
 
-    def _on_detect(has_pw: bool) -> None:
+    def _on_detect(mode: object) -> None:
         if gen is not None and _TAB_GEN.get(tid) != gen:
             return
-        if not has_pw or _FILLED_URLS.get(tid) == url:
+        if not mode:
+            return
+        mode_str = str(mode)
+        # Allow upgrading from 'user' (step 1) -> 'pw' (step 2) on the exact same URL
+        prev = _FILLED_URLS.get(tid)
+        if prev == f"pw:{url}" or (mode_str == "user" and prev == f"user:{url}"):
             return
         match = _find_unique_entry(url)
         if match is None:
             return
         entry_id, username = match
-        password = _get_password(entry_id)
-        if not password:
+        password = _get_password(entry_id) if mode_str == "pw" else ""
+        if mode_str == "pw" and not password:
+            return
+        if mode_str == "user" and not username:
             return
 
-        def _on_filled(ok: bool) -> None:
-            if ok:
-                _FILLED_URLS[tid] = url
+        def _on_filled(filled_mode: object) -> None:
+            if filled_mode:
+                _FILLED_URLS[tid] = f"{filled_mode}:{url}"
 
         try:
             tab.run_js_async(_fill_js(username, password), callback=_on_filled, world=_JS_WORLD)
